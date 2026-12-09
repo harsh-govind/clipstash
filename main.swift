@@ -8,6 +8,16 @@ import Carbon
 import CryptoKit
 import ServiceManagement
 
+/// Yellow warning triangle shown in the menu bar while a required permission is missing.
+func warningIcon() -> NSImage? {
+    let cfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+        .applying(.init(paletteColors: [.black, .systemYellow]))
+    let img = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Permission needed")?
+        .withSymbolConfiguration(cfg)
+    img?.isTemplate = false
+    return img
+}
+
 // MARK: - Model & storage
 
 struct Clip: Codable {
@@ -461,6 +471,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     lazy var history = HistoryWindow(store: store)
     var statusItem: NSStatusItem!
     var hotKeyOK = false
+    var permissionMissing = false
 
     func applicationDidFinishLaunching(_ n: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -489,12 +500,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             _ = AXIsProcessTrustedWithOptions(opts)
         }
 
+        checkPermission()
+        let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.checkPermission() }
+        RunLoop.main.add(t, forMode: .common)
+
         if ProcessInfo.processInfo.arguments.contains("--show") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.history.show() }
         }
     }
 
+    /// Accessibility is needed to paste into other apps. Watch it so a lost permission shows up
+    /// as a yellow warning icon instead of pasting silently doing nothing.
+    func checkPermission() {
+        let missing = !AXIsProcessTrusted()
+        guard missing != permissionMissing else { return }
+        permissionMissing = missing
+        updateIcon()
+    }
+
+    @objc func fixPermission() {
+        // Clear a stale entry (e.g. left over from an older build) so macOS asks again cleanly.
+        let reset = Process()
+        reset.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        reset.arguments = ["reset", "Accessibility", Bundle.main.bundleIdentifier ?? "local.clipstash"]
+        try? reset.run()
+        reset.waitUntilExit()
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(opts)
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+    }
+
     func updateIcon() {
+        statusItem.button?.toolTip = permissionMissing ? "ClipStash — Accessibility permission is off, pasting won't work. Click to fix." : "ClipStash"
+        if permissionMissing {
+            statusItem.button?.image = warningIcon()
+            return
+        }
         let name = watcher.paused ? "pause.circle" : "list.clipboard"
         let img = NSImage(systemSymbolName: name, accessibilityDescription: "ClipStash")
             ?? NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: "ClipStash")
@@ -545,6 +586,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        if permissionMissing {
+            let warn = NSMenuItem(title: "Accessibility permission is off — can't paste", action: nil, keyEquivalent: "")
+            warn.image = warningIcon()
+            menu.addItem(warn)
+            let fix = NSMenuItem(title: "Fix Permission…", action: #selector(fixPermission), keyEquivalent: "")
+            fix.image = NSImage(systemSymbolName: "wrench.and.screwdriver", accessibilityDescription: nil)
+            fix.target = self
+            menu.addItem(fix)
+            menu.addItem(.separator())
+        }
         let open = NSMenuItem(title: "Open Clipboard History", action: #selector(toggleHistory), keyEquivalent: "v")
         open.keyEquivalentModifierMask = [.command, .shift]
         open.target = self
